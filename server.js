@@ -1621,7 +1621,7 @@ app.get(
       if (!nick) return res.status(400).json({ ok: false, error: "NICK_REQUIRED" });
 
       const r = await pool.query(
-        `SELECT id,nick,xp,premium,password_temp,created_at,last_login_at
+        `SELECT id,nick,xp,premium,points,password_temp,created_at,last_login_at
          FROM users
          WHERE LOWER(nick)=LOWER($1)
          LIMIT 1`,
@@ -1636,6 +1636,7 @@ app.get(
           id: row.id,
           nick: row.nick,
           xp: Number(row.xp || 0),
+          points: Number(row.points || 0),
           premium: !!row.premium,
           password_temp: !!row.password_temp,
           created_at: Number(row.created_at || 0),
