@@ -192,7 +192,7 @@ function normalizeAvatarFilename(raw, levelFallback = 1) {
     return `level-${n}-1.webp`;
   }
 
-  return levelToAvatar(levelFallback, 1);
+  return "level-1-1.webp"; // avatar base (os outros só pela loja)
 }
 
 const PROFILE_ACHIEVEMENTS = [
@@ -246,7 +246,9 @@ function buildProfileStatsRow(row) {
     xp,
     level,
     avatar: normalizeAvatarFilename(row?.avatar, level),
-    frame: row?.frame || "auto",
+    frame: normalizeFrame(row?.frame),
+    points: Number(row?.points || 0),
+    ...cosmeticView(row),
     premium: !!row.premium,
     premiumUntil: row.premium_until ? Number(row.premium_until) : null,
     passwordTemp: !!row.password_temp,
@@ -512,6 +514,88 @@ async function initDb() {
     ON promos(link);
   `);
 
+  /* =========================
+     LOJA / PONTOS / DESAFIOS
+  ========================= */
+
+  await pool.query(`
+    ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS points BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS name_color TEXT,
+    ADD COLUMN IF NOT EXISTS badge TEXT,
+    ADD COLUMN IF NOT EXISTS title TEXT,
+    ADD COLUMN IF NOT EXISTS login_streak INT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS login_streak_day TEXT;
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS user_inventory(
+      user_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      acquired_at BIGINT NOT NULL,
+      PRIMARY KEY (user_id, item_id)
+    );
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS points_log(
+      id BIGSERIAL PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      delta BIGINT NOT NULL,
+      reason TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS points_log_user_idx ON points_log(user_id, created_at DESC);`);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS challenge_claims(
+      user_id TEXT NOT NULL,
+      challenge_id TEXT NOT NULL,
+      period_key TEXT NOT NULL,
+      claimed_at BIGINT NOT NULL,
+      PRIMARY KEY (user_id, challenge_id, period_key)
+    );
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS daily_stats(
+      user_id TEXT NOT NULL,
+      day TEXT NOT NULL,
+      downloads INT NOT NULL DEFAULT 0,
+      favorites INT NOT NULL DEFAULT 0,
+      themes INT NOT NULL DEFAULT 0,
+      youtube INT NOT NULL DEFAULT 0,
+      chat INT NOT NULL DEFAULT 0,
+      xp_bought INT NOT NULL DEFAULT 0,
+      PRIMARY KEY (user_id, day)
+    );
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_meta(
+      key TEXT PRIMARY KEY,
+      value TEXT,
+      updated_at BIGINT
+    );
+  `);
+
+  // 🔄 RESET ÚNICO: todo mundo volta pro avatar base e sem moldura.
+  // Roda só uma vez (marcado em app_meta). Antes disso, guarda um backup dos valores antigos.
+  const resetDone = await pool.query(`SELECT 1 FROM app_meta WHERE key='shop_reset_v1' LIMIT 1`);
+  if (!resetDone.rowCount) {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS users_cosmetics_backup_v1 AS
+      SELECT id, avatar, frame FROM users;
+    `);
+    await pool.query(`UPDATE users SET avatar='level-1-1.webp', frame='none'`);
+    await pool.query(
+      `INSERT INTO app_meta(key, value, updated_at) VALUES('shop_reset_v1','done',$1)`,
+      [Date.now()]
+    );
+    console.log("🔄 Reset de avatares/molduras aplicado (shop_reset_v1).");
+  }
+
 }
 
 // 🚀 Inicializa banco antes de subir servidor
@@ -677,7 +761,7 @@ app.post("/api/login", async (req, res) => {
         nick: user.nick,
         xp: Number(user.xp || 0),
         avatar: normalizeAvatarFilename(user.avatar, xpToLevel(Number(user.xp || 0))),
-        frame: user.frame || "auto",
+        frame: normalizeFrame(user.frame),
         password_temp: !!user.password_temp,
       },
     });
@@ -694,7 +778,7 @@ app.post("/api/login", async (req, res) => {
 app.get("/api/me", auth, async (req, res) => {
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -740,7 +824,7 @@ app.get("/api/profile/me", auth, async (req, res) => {
     await cleanupExpiredPremiumAccounts();
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -763,7 +847,7 @@ app.get("/api/profile/:nick", async (req, res) => {
     const nick = (req.params.nick || "").toString().trim();
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
          FROM users
          WHERE LOWER(nick)=LOWER($1)
          LIMIT 1`,
@@ -775,6 +859,7 @@ app.get("/api/profile/:nick", async (req, res) => {
 
     const profile = buildProfileStatsRow(r.rows[0]);
     delete profile.passwordTemp;
+    delete profile.points;
     return res.json({ ok: true, profile });
   } catch (e) {
     console.error("PROFILE_PUBLIC_FAIL:", e);
@@ -789,7 +874,7 @@ app.post("/api/profile/avatar", auth, async (req, res) => {
 
     const userR = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -797,18 +882,15 @@ app.post("/api/profile/avatar", auth, async (req, res) => {
     if (userR.rowCount === 0)
       return res.status(404).json({ ok: false, error: "NOT_FOUND" });
 
-    const user = userR.rows[0];
-    const level = xpToLevel(Number(user.xp || 0));
-
-    if (requestedLevel > level) {
-      return res.status(403).json({ ok: false, error: "AVATAR_LOCKED", needLevel: requestedLevel, currentLevel: level });
+    if (avatar !== BASE_AVATAR && !(await userOwns(req.user.id, "avatar:" + avatar.replace(".webp", "")))) {
+      return res.status(403).json({ ok: false, error: "AVATAR_LOCKED" });
     }
 
     await pool.query(`UPDATE users SET avatar=$2 WHERE id=$1`, [req.user.id, avatar]);
 
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -831,17 +913,16 @@ app.post("/api/profile/frame", auth, async (req, res) => {
     const userR = await pool.query(`SELECT xp FROM users WHERE id=$1 LIMIT 1`, [req.user.id]);
     if (userR.rowCount === 0) return res.status(404).json({ ok: false, error: "NOT_FOUND" });
 
-    const level = xpToLevel(Number(userR.rows[0].xp || 0));
-    const numFrame = parseInt(frame);
-    if (!isNaN(numFrame) && numFrame > level) {
-      return res.status(403).json({ ok: false, error: "FRAME_LOCKED", needLevel: numFrame, currentLevel: level });
+    const finalFrame = frame === "auto" ? "none" : frame;
+    if (finalFrame !== "none" && !(await userOwns(req.user.id, "frame:" + finalFrame))) {
+      return res.status(403).json({ ok: false, error: "FRAME_LOCKED" });
     }
 
-    await pool.query(`UPDATE users SET frame=$2 WHERE id=$1`, [req.user.id, frame]);
+    await pool.query(`UPDATE users SET frame=$2 WHERE id=$1`, [req.user.id, finalFrame]);
 
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -879,10 +960,11 @@ app.post("/api/profile/action", auth, async (req, res) => {
       `UPDATE users SET ${col} = COALESCE(${col}, 0) + $1 WHERE id=$2`,
       [amount, req.user.id]
     );
+    bumpDaily(req.user.id, col.replace("_count", ""), amount).catch((e) => console.error("BUMP_DAILY_FAIL:", e));
 
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -896,6 +978,563 @@ app.post("/api/profile/action", auth, async (req, res) => {
     return res.status(500).json({ ok: false, error: "PROFILE_ACTION_FAIL" });
   }
 });
+
+/* =========================
+   🛍️ LOJA / INVENTÁRIO / DESAFIOS (pontos)
+   - Preços, desafios e recompensas ficam todos aqui em cima, é só editar os números.
+   - Tudo é validado no servidor (saldo, posse, limites). O front só pede.
+========================= */
+
+const BASE_AVATAR = "level-1-1.webp"; // avatar base de todo mundo (grátis, sempre disponível)
+
+// Limite de XP que cada usuário pode comprar por dia
+const XP_DAILY_CAP = 1500;
+
+// Preços por faixa de nível do avatar / moldura (editável)
+const AVATAR_TIERS = [
+  { upTo: 4,  rarity: "common",    price: 100 },
+  { upTo: 9,  rarity: "rare",      price: 250 },
+  { upTo: 13, rarity: "epic",      price: 500 },
+  { upTo: 15, rarity: "legendary", price: 1000 },
+];
+const FRAME_TIERS = [
+  { upTo: 4,  rarity: "common",    price: 150 },
+  { upTo: 9,  rarity: "rare",      price: 350 },
+  { upTo: 13, rarity: "epic",      price: 700 },
+  { upTo: 15, rarity: "legendary", price: 1200 },
+];
+
+// Nomes coloridos: a chave vira a classe CSS "nc-<chave>" no site
+const COLOR_ITEMS = [
+  { key: "ruby",      name: "Rubi",            price: 80,  rarity: "common" },
+  { key: "ocean",     name: "Oceano",          price: 80,  rarity: "common" },
+  { key: "lime",      name: "Limão",           price: 80,  rarity: "common" },
+  { key: "sun",       name: "Sol",             price: 80,  rarity: "common" },
+  { key: "violet",    name: "Violeta",         price: 80,  rarity: "common" },
+  { key: "orange",    name: "Laranja",         price: 80,  rarity: "common" },
+  { key: "sunset",    name: "Pôr do sol",      price: 300, rarity: "rare" },
+  { key: "aurora",    name: "Aurora",          price: 300, rarity: "rare" },
+  { key: "ice",       name: "Gelo",            price: 300, rarity: "rare" },
+  { key: "rainbow",   name: "Arco-íris",       price: 600, rarity: "epic" },
+  { key: "neon",      name: "Neon",            price: 600, rarity: "epic" },
+  { key: "goldshine", name: "Ouro brilhante",  price: 800, rarity: "legendary" },
+];
+
+// Selos ao lado do nome
+const BADGE_ITEMS = [
+  { key: "controller", emoji: "🎮", name: "Controle",  price: 150, rarity: "common" },
+  { key: "fire",       emoji: "🔥", name: "Fogo",      price: 150, rarity: "common" },
+  { key: "star",       emoji: "⭐", name: "Estrela",   price: 200, rarity: "common" },
+  { key: "rocket",     emoji: "🚀", name: "Foguete",   price: 250, rarity: "rare" },
+  { key: "ghost",      emoji: "👻", name: "Fantasma",  price: 250, rarity: "rare" },
+  { key: "skull",      emoji: "💀", name: "Caveira",   price: 300, rarity: "rare" },
+  { key: "diamond",    emoji: "💎", name: "Diamante",  price: 500, rarity: "epic" },
+  { key: "dragon",     emoji: "🐉", name: "Dragão",    price: 600, rarity: "epic" },
+  { key: "crown",      emoji: "👑", name: "Coroa",     price: 800, rarity: "legendary" },
+];
+
+// Títulos (texto pequeno embaixo do nome no chat)
+const TITLE_ITEMS = [
+  { key: "gamer",    text: "Gamer Raiz",         price: 200, rarity: "common" },
+  { key: "cacador",  text: "Caçador de Jogos",   price: 250, rarity: "rare" },
+  { key: "veterano", text: "Veterano",           price: 350, rarity: "rare" },
+  { key: "modder",   text: "Mestre dos Mods",    price: 450, rarity: "epic" },
+  { key: "lenda",    text: "Lenda do ToolFlix",  price: 900, rarity: "legendary" },
+];
+
+// Pacotes de XP (consumíveis: não vão pro inventário)
+const XP_PACKS = [
+  { amount: 100,  price: 60 },
+  { amount: 500,  price: 250 },
+  { amount: 1000, price: 450 },
+];
+
+// Desafios. period: daily | weekly | once
+const CHALLENGES = [
+  // ---- diários (resetam todo dia, horário de Brasília)
+  { id: "daily_login", period: "daily",  kind: "login",     need: 1,  reward: 10, title: "Login diário",         desc: "Entre no ToolFlix hoje" },
+  { id: "d_download",  period: "daily",  stat: "downloads",  need: 1,  reward: 10, title: "Baixe um jogo",        desc: "Faça 1 download hoje" },
+  { id: "d_favorite",  period: "daily",  stat: "favorites",  need: 2,  reward: 8,  title: "Favoritos do dia",     desc: "Favorite 2 jogos hoje" },
+  { id: "d_theme",     period: "daily",  stat: "themes",     need: 1,  reward: 5,  title: "Trocar de visual",     desc: "Troque o tema do site" },
+  { id: "d_youtube",   period: "daily",  stat: "youtube",    need: 1,  reward: 8,  title: "Assista um trailer",   desc: "Veja 1 trailer hoje" },
+  { id: "d_chat",      period: "daily",  stat: "chat",       need: 5,  reward: 10, title: "Bater papo",           desc: "Mande 5 mensagens no chat global" },
+  // ---- semanais (resetam na segunda-feira)
+  { id: "w_login",     period: "weekly", kind: "loginDays",  need: 5,  reward: 60, title: "Presença na semana",   desc: "Faça login em 5 dias diferentes" },
+  { id: "w_download",  period: "weekly", stat: "downloads",  need: 7,  reward: 50, title: "Baixador da semana",   desc: "Faça 7 downloads na semana" },
+  { id: "w_favorite",  period: "weekly", stat: "favorites",  need: 10, reward: 40, title: "Curador",              desc: "Favorite 10 jogos na semana" },
+  { id: "w_youtube",   period: "weekly", stat: "youtube",    need: 10, reward: 40, title: "Cinéfilo gamer",       desc: "Veja 10 trailers na semana" },
+  { id: "w_chat",      period: "weekly", stat: "chat",       need: 30, reward: 40, title: "Alma do chat",         desc: "Mande 30 mensagens na semana" },
+  // ---- conquistas únicas
+  { id: "o_level_5",   period: "once",   kind: "level",      need: 5,  reward: 50,  title: "Nível 5",             desc: "Chegue ao nível 5" },
+  { id: "o_level_10",  period: "once",   kind: "level",      need: 10, reward: 100, title: "Nível 10",            desc: "Chegue ao nível 10" },
+  { id: "o_level_15",  period: "once",   kind: "level",      need: 15, reward: 200, title: "Nível 15",            desc: "Chegue ao nível 15" },
+  { id: "o_first_buy", period: "once",   kind: "purchases",  need: 1,  reward: 25,  title: "Primeira compra",     desc: "Compre qualquer item na loja" },
+];
+
+// Bônus de sequência no login diário (somado aos 10 pontos base)
+function streakBonus(streak) {
+  if (streak >= 30) return 50;
+  if (streak >= 7) return 15;
+  if (streak >= 3) return 5;
+  return 0;
+}
+
+// ---------- catálogo ----------
+function tierFor(tiers, n) {
+  return tiers.find((t) => n <= t.upTo) || tiers[tiers.length - 1];
+}
+
+const SHOP_ITEMS = [];
+
+for (let L = 1; L <= 15; L++) {
+  for (let S = 1; S <= 3; S++) {
+    const key = `level-${L}-${S}`;
+    const file = `${key}.webp`;
+    if (file === BASE_AVATAR) continue; // o base não é vendido
+    const t = tierFor(AVATAR_TIERS, L);
+    SHOP_ITEMS.push({
+      id: `avatar:${key}`, type: "avatar", key, file,
+      name: `Avatar ${(L - 1) * 3 + S}`, price: t.price, rarity: t.rarity,
+    });
+  }
+}
+for (let n = 1; n <= 15; n++) {
+  const t = tierFor(FRAME_TIERS, n);
+  SHOP_ITEMS.push({
+    id: `frame:${n}`, type: "frame", key: String(n), frame: n,
+    name: `Moldura ${n}`, price: t.price, rarity: t.rarity,
+  });
+}
+COLOR_ITEMS.forEach((c) =>
+  SHOP_ITEMS.push({ id: `color:${c.key}`, type: "color", key: c.key, name: c.name, price: c.price, rarity: c.rarity })
+);
+BADGE_ITEMS.forEach((b) =>
+  SHOP_ITEMS.push({ id: `badge:${b.key}`, type: "badge", key: b.key, emoji: b.emoji, name: b.name, price: b.price, rarity: b.rarity })
+);
+TITLE_ITEMS.forEach((t) =>
+  SHOP_ITEMS.push({ id: `title:${t.key}`, type: "title", key: t.key, text: t.text, name: t.text, price: t.price, rarity: t.rarity })
+);
+XP_PACKS.forEach((p) =>
+  SHOP_ITEMS.push({ id: `xp:${p.amount}`, type: "xp", key: String(p.amount), amount: p.amount, name: `+${p.amount} XP`, price: p.price, rarity: "common" })
+);
+
+const SHOP_BY_ID = new Map(SHOP_ITEMS.map((i) => [i.id, i]));
+const COLOR_KEYS = new Set(COLOR_ITEMS.map((c) => c.key));
+const BADGE_EMOJI = Object.fromEntries(BADGE_ITEMS.map((b) => [b.key, b.emoji]));
+const TITLE_TEXT = Object.fromEntries(TITLE_ITEMS.map((t) => [t.key, t.text]));
+
+// Como o nome colorido / selo / título aparecem no chat e no perfil
+function cosmeticView(row) {
+  const nc = row?.name_color && COLOR_KEYS.has(row.name_color) ? `nc-${row.name_color}` : "";
+  const badge = row?.badge ? BADGE_EMOJI[row.badge] || "" : "";
+  const title = row?.title ? TITLE_TEXT[row.title] || "" : "";
+  return { nameClass: nc, badgeEmoji: badge, titleText: title };
+}
+
+function normalizeFrame(f) {
+  const s = String(f || "none").trim();
+  if (s === "auto" || s === "") return "none";
+  return s;
+}
+
+// ---------- datas (horário de Brasília, UTC-3) ----------
+function dayKey(ts = Date.now()) {
+  return new Date(ts - 3 * 3600 * 1000).toISOString().slice(0, 10);
+}
+function weekRange(day) {
+  const d = new Date(day + "T00:00:00Z");
+  const dow = (d.getUTCDay() + 6) % 7; // segunda = 0
+  const start = new Date(d.getTime() - dow * 86400000);
+  const end = new Date(start.getTime() + 6 * 86400000);
+  return { start: start.toISOString().slice(0, 10), end: end.toISOString().slice(0, 10) };
+}
+
+// ---------- contadores diários (base dos desafios) ----------
+const DAILY_COLS = new Set(["downloads", "favorites", "themes", "youtube", "chat"]);
+
+async function bumpDaily(userId, col, n) {
+  if (!DAILY_COLS.has(col)) return;
+  const amt = Math.max(0, Math.min(Number(n) || 0, 50));
+  if (!amt) return;
+  await pool.query(
+    `INSERT INTO daily_stats(user_id, day, ${col}) VALUES($1,$2,$3)
+     ON CONFLICT (user_id, day) DO UPDATE SET ${col} = daily_stats.${col} + EXCLUDED.${col}`,
+    [userId, dayKey(), amt]
+  );
+}
+
+async function userOwns(userId, itemId) {
+  const r = await pool.query(
+    `SELECT 1 FROM user_inventory WHERE user_id=$1 AND item_id=$2 LIMIT 1`,
+    [userId, itemId]
+  );
+  return r.rowCount > 0;
+}
+
+const PROFILE_COLS = `id,nick,xp,premium,premium_until,created_at,last_login_at,
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title`;
+
+async function loadProfileRow(userId) {
+  const r = await pool.query(`SELECT ${PROFILE_COLS} FROM users WHERE id=$1 LIMIT 1`, [userId]);
+  return r.rows[0] || null;
+}
+
+/* ---------- LOJA ---------- */
+
+app.get("/api/shop", auth, async (req, res) => {
+  try {
+    const u = await pool.query(
+      `SELECT points, avatar, frame, name_color, badge, title FROM users WHERE id=$1 LIMIT 1`,
+      [req.user.id]
+    );
+    if (!u.rowCount) return res.status(404).json({ ok: false, error: "NOT_FOUND" });
+    const row = u.rows[0];
+
+    const inv = await pool.query(`SELECT item_id FROM user_inventory WHERE user_id=$1`, [req.user.id]);
+    const owned = new Set(inv.rows.map((x) => x.item_id));
+
+    const today = dayKey();
+    const xpDay = await pool.query(
+      `SELECT xp_bought FROM daily_stats WHERE user_id=$1 AND day=$2`,
+      [req.user.id, today]
+    );
+    const xpBought = Number(xpDay.rows[0]?.xp_bought || 0);
+
+    const baseItem = {
+      id: "avatar:level-1-1", type: "avatar", key: "level-1-1", file: BASE_AVATAR,
+      name: "Avatar 1", price: 0, rarity: "common", owned: true, base: true,
+    };
+
+    const items = [baseItem].concat(
+      SHOP_ITEMS.map((i) => ({ ...i, owned: i.type === "xp" ? false : owned.has(i.id) }))
+    );
+
+    res.json({
+      ok: true,
+      points: Number(row.points || 0),
+      equipped: {
+        avatar: normalizeAvatarFilename(row.avatar, 1).replace(".webp", ""),
+        frame: normalizeFrame(row.frame),
+        color: row.name_color || null,
+        badge: row.badge || null,
+        title: row.title || null,
+      },
+      xpDailyCap: XP_DAILY_CAP,
+      xpBoughtToday: xpBought,
+      items,
+    });
+  } catch (e) {
+    console.error("SHOP_FAIL:", e);
+    res.status(500).json({ ok: false, error: "SHOP_FAIL" });
+  }
+});
+
+app.post("/api/shop/buy", auth, async (req, res) => {
+  const itemId = String(req.body?.id || "");
+  const item = SHOP_BY_ID.get(itemId);
+  if (!item) return res.status(400).json({ ok: false, error: "INVALID_ITEM" });
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const ur = await client.query(`SELECT points, xp FROM users WHERE id=$1 FOR UPDATE`, [req.user.id]);
+    if (!ur.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ ok: false, error: "NOT_FOUND" });
+    }
+    const points = Number(ur.rows[0].points || 0);
+
+    if (item.type !== "xp") {
+      const has = await client.query(
+        `SELECT 1 FROM user_inventory WHERE user_id=$1 AND item_id=$2`,
+        [req.user.id, item.id]
+      );
+      if (has.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ ok: false, error: "ALREADY_OWNED" });
+      }
+    }
+
+    if (points < item.price) {
+      await client.query("ROLLBACK");
+      return res.status(402).json({ ok: false, error: "NOT_ENOUGH_POINTS", need: item.price, have: points });
+    }
+
+    if (item.type === "xp") {
+      const today = dayKey();
+      const d = await client.query(
+        `SELECT xp_bought FROM daily_stats WHERE user_id=$1 AND day=$2 FOR UPDATE`,
+        [req.user.id, today]
+      );
+      const bought = Number(d.rows[0]?.xp_bought || 0);
+      if (bought + item.amount > XP_DAILY_CAP) {
+        await client.query("ROLLBACK");
+        return res.status(429).json({
+          ok: false, error: "XP_DAILY_LIMIT", cap: XP_DAILY_CAP, bought,
+        });
+      }
+      await client.query(
+        `INSERT INTO daily_stats(user_id, day, xp_bought) VALUES($1,$2,$3)
+         ON CONFLICT (user_id, day) DO UPDATE SET xp_bought = daily_stats.xp_bought + EXCLUDED.xp_bought`,
+        [req.user.id, today, item.amount]
+      );
+      await client.query(
+        `UPDATE users SET points = points - $2, xp = COALESCE(xp,0) + $3 WHERE id=$1`,
+        [req.user.id, item.price, item.amount]
+      );
+    } else {
+      await client.query(`UPDATE users SET points = points - $2 WHERE id=$1`, [req.user.id, item.price]);
+      await client.query(
+        `INSERT INTO user_inventory(user_id, item_id, acquired_at) VALUES($1,$2,$3)`,
+        [req.user.id, item.id, Date.now()]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO points_log(user_id, delta, reason, created_at) VALUES($1,$2,$3,$4)`,
+      [req.user.id, -item.price, `buy:${item.id}`, Date.now()]
+    );
+
+    await client.query("COMMIT");
+
+    const row = await loadProfileRow(req.user.id);
+    res.json({ ok: true, item: { id: item.id, name: item.name, type: item.type }, profile: buildProfileStatsRow(row) });
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch {}
+    console.error("SHOP_BUY_FAIL:", e);
+    res.status(500).json({ ok: false, error: "SHOP_BUY_FAIL" });
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/shop/equip", auth, async (req, res) => {
+  try {
+    const slot = String(req.body?.slot || "").toLowerCase();
+    const id = req.body?.id == null ? null : String(req.body.id);
+    const COL = { avatar: "avatar", frame: "frame", color: "name_color", badge: "badge", title: "title" };
+    if (!COL[slot]) return res.status(400).json({ ok: false, error: "INVALID_SLOT" });
+
+    let value;
+    if (id === null || id === "avatar:level-1-1") {
+      // tirar o item equipado: avatar volta pro base, moldura vira "none", o resto fica vazio
+      value = slot === "avatar" ? BASE_AVATAR : slot === "frame" ? "none" : null;
+    } else {
+      const item = SHOP_BY_ID.get(id);
+      if (!item || item.type !== slot) return res.status(400).json({ ok: false, error: "INVALID_ITEM" });
+      if (!(await userOwns(req.user.id, item.id))) {
+        return res.status(403).json({ ok: false, error: "NOT_OWNED" });
+      }
+      value = slot === "avatar" ? item.file : item.key;
+    }
+
+    await pool.query(`UPDATE users SET ${COL[slot]}=$2 WHERE id=$1`, [req.user.id, value]);
+    const row = await loadProfileRow(req.user.id);
+    res.json({ ok: true, profile: buildProfileStatsRow(row) });
+  } catch (e) {
+    console.error("SHOP_EQUIP_FAIL:", e);
+    res.status(500).json({ ok: false, error: "SHOP_EQUIP_FAIL" });
+  }
+});
+
+/* ---------- DESAFIOS ---------- */
+
+async function loadChallengeContext(userId) {
+  const now = Date.now();
+  const today = dayKey(now);
+  const yesterday = dayKey(now - 86400000);
+  const wk = weekRange(today);
+
+  const [u, d, w, loginDays, buys, claims] = await Promise.all([
+    pool.query(`SELECT xp, points, login_streak, login_streak_day FROM users WHERE id=$1 LIMIT 1`, [userId]),
+    pool.query(
+      `SELECT downloads, favorites, themes, youtube, chat FROM daily_stats WHERE user_id=$1 AND day=$2`,
+      [userId, today]
+    ),
+    pool.query(
+      `SELECT COALESCE(SUM(downloads),0) AS downloads, COALESCE(SUM(favorites),0) AS favorites,
+              COALESCE(SUM(themes),0) AS themes, COALESCE(SUM(youtube),0) AS youtube,
+              COALESCE(SUM(chat),0) AS chat
+         FROM daily_stats WHERE user_id=$1 AND day>=$2 AND day<=$3`,
+      [userId, wk.start, wk.end]
+    ),
+    pool.query(
+      `SELECT COUNT(*) AS c FROM challenge_claims
+        WHERE user_id=$1 AND challenge_id='daily_login' AND period_key>=$2 AND period_key<=$3`,
+      [userId, wk.start, wk.end]
+    ),
+    pool.query(`SELECT COUNT(*) AS c FROM points_log WHERE user_id=$1 AND reason LIKE 'buy:%'`, [userId]),
+    pool.query(
+      `SELECT challenge_id, period_key FROM challenge_claims
+        WHERE user_id=$1 AND (period_key=$2 OR period_key=$3 OR period_key='once')`,
+      [userId, today, wk.start]
+    ),
+  ]);
+
+  const toNums = (row) => Object.fromEntries(Object.entries(row || {}).map(([k, v]) => [k, Number(v || 0)]));
+  const user = u.rows[0] || {};
+  const streak = Number(user.login_streak || 0);
+  const streakDay = user.login_streak_day || "";
+  let nextStreak = 1;
+  if (streakDay === today) nextStreak = streak;
+  else if (streakDay === yesterday) nextStreak = streak + 1;
+
+  return {
+    now, today, yesterday, wk,
+    user,
+    streak, streakDay, nextStreak,
+    daily: toNums(d.rows[0]),
+    weekly: toNums(w.rows[0]),
+    loginDays: Number(loginDays.rows[0]?.c || 0),
+    purchases: Number(buys.rows[0]?.c || 0),
+    level: xpToLevel(Number(user.xp || 0)),
+    claimed: new Set(claims.rows.map((r) => `${r.challenge_id}|${r.period_key}`)),
+  };
+}
+
+function challengePeriodKey(def, ctx) {
+  if (def.period === "daily") return ctx.today;
+  if (def.period === "weekly") return ctx.wk.start;
+  return "once";
+}
+
+function challengeProgress(def, ctx) {
+  if (def.kind === "login") return 1;
+  if (def.kind === "loginDays") return ctx.loginDays;
+  if (def.kind === "level") return ctx.level;
+  if (def.kind === "purchases") return ctx.purchases;
+  if (def.stat) return Number((def.period === "weekly" ? ctx.weekly : ctx.daily)[def.stat] || 0);
+  return 0;
+}
+
+function challengeReward(def, ctx) {
+  if (def.id === "daily_login") return def.reward + streakBonus(ctx.nextStreak);
+  return def.reward;
+}
+
+app.get("/api/challenges", auth, async (req, res) => {
+  try {
+    const ctx = await loadChallengeContext(req.user.id);
+
+    // limpeza leve dos contadores antigos
+    if (Math.random() < 0.05) {
+      pool.query(`DELETE FROM daily_stats WHERE day < $1`, [dayKey(ctx.now - 20 * 86400000)]).catch(() => {});
+    }
+
+    const list = CHALLENGES.map((def) => {
+      const key = challengePeriodKey(def, ctx);
+      const claimed = ctx.claimed.has(`${def.id}|${key}`);
+      const progress = Math.min(challengeProgress(def, ctx), def.need);
+      return {
+        id: def.id, period: def.period, title: def.title, desc: def.desc,
+        need: def.need, progress, reward: challengeReward(def, ctx),
+        claimed, claimable: !claimed && progress >= def.need,
+      };
+    });
+
+    res.json({
+      ok: true,
+      points: Number(ctx.user.points || 0),
+      streak: ctx.streakDay === ctx.today || ctx.streakDay === ctx.yesterday ? ctx.streak : 0,
+      today: ctx.today,
+      challenges: list,
+    });
+  } catch (e) {
+    console.error("CHALLENGES_FAIL:", e);
+    res.status(500).json({ ok: false, error: "CHALLENGES_FAIL" });
+  }
+});
+
+app.post("/api/challenges/claim", auth, async (req, res) => {
+  const def = CHALLENGES.find((c) => c.id === String(req.body?.id || ""));
+  if (!def) return res.status(400).json({ ok: false, error: "INVALID_CHALLENGE" });
+
+  const client = await pool.connect();
+  try {
+    const ctx = await loadChallengeContext(req.user.id);
+    const key = challengePeriodKey(def, ctx);
+
+    if (ctx.claimed.has(`${def.id}|${key}`)) {
+      return res.status(409).json({ ok: false, error: "ALREADY_CLAIMED" });
+    }
+    if (challengeProgress(def, ctx) < def.need) {
+      return res.status(400).json({ ok: false, error: "NOT_COMPLETED" });
+    }
+
+    const reward = challengeReward(def, ctx);
+
+    await client.query("BEGIN");
+    const ins = await client.query(
+      `INSERT INTO challenge_claims(user_id, challenge_id, period_key, claimed_at)
+       VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING 1`,
+      [req.user.id, def.id, key, Date.now()]
+    );
+    if (!ins.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ ok: false, error: "ALREADY_CLAIMED" });
+    }
+
+    let streak = ctx.streak;
+    if (def.id === "daily_login") {
+      streak = ctx.nextStreak;
+      await client.query(
+        `UPDATE users SET points = points + $2, login_streak=$3, login_streak_day=$4 WHERE id=$1`,
+        [req.user.id, reward, streak, ctx.today]
+      );
+    } else {
+      await client.query(`UPDATE users SET points = points + $2 WHERE id=$1`, [req.user.id, reward]);
+    }
+    await client.query(
+      `INSERT INTO points_log(user_id, delta, reason, created_at) VALUES($1,$2,$3,$4)`,
+      [req.user.id, reward, `challenge:${def.id}`, Date.now()]
+    );
+    await client.query("COMMIT");
+
+    const p = await pool.query(`SELECT points FROM users WHERE id=$1`, [req.user.id]);
+    res.json({ ok: true, reward, points: Number(p.rows[0]?.points || 0), streak, id: def.id });
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch {}
+    console.error("CHALLENGE_CLAIM_FAIL:", e);
+    res.status(500).json({ ok: false, error: "CHALLENGE_CLAIM_FAIL" });
+  } finally {
+    client.release();
+  }
+});
+
+/* ---------- ADMIN: dar / definir pontos ---------- */
+// body: { nick, add: 100 }  ou  { nick, points: 500 }
+app.post("/api/admin/set-points", authOptional, requireAdminOrMaster, async (req, res) => {
+  try {
+    const nick = String(req.body?.nick || "").trim();
+    if (!nick) return res.status(400).json({ ok: false, error: "NICK_REQUIRED" });
+
+    const hasAdd = req.body?.add !== undefined && req.body?.add !== null && req.body?.add !== "";
+    const n = Number(hasAdd ? req.body.add : req.body?.points);
+    if (!Number.isFinite(n)) return res.status(400).json({ ok: false, error: "INVALID_POINTS" });
+
+    const r = hasAdd
+      ? await pool.query(
+          `UPDATE users SET points = GREATEST(0, COALESCE(points,0) + $1) WHERE LOWER(nick)=LOWER($2) RETURNING id, nick, points`,
+          [Math.trunc(n), nick]
+        )
+      : await pool.query(
+          `UPDATE users SET points = GREATEST(0, $1) WHERE LOWER(nick)=LOWER($2) RETURNING id, nick, points`,
+          [Math.trunc(n), nick]
+        );
+    if (!r.rowCount) return res.status(404).json({ ok: false, error: "USER_NOT_FOUND" });
+
+    await pool.query(
+      `INSERT INTO points_log(user_id, delta, reason, created_at) VALUES($1,$2,$3,$4)`,
+      [r.rows[0].id, Math.trunc(n), hasAdd ? "admin:add" : "admin:set", Date.now()]
+    );
+    res.json({ ok: true, user: { ...r.rows[0], points: Number(r.rows[0].points || 0) } });
+  } catch (e) {
+    console.error("SET_POINTS_FAIL:", e);
+    res.status(500).json({ ok: false, error: "SET_POINTS_FAIL" });
+  }
+});
+
 
 app.post("/api/change-password", auth, async (req, res) => {
   try {
@@ -1168,7 +1807,7 @@ app.get("/api/ranking", async (req, res) => {
         xp,
         level,
         avatar: normalizeAvatarFilename(row.avatar, level),
-        frame: row.frame || "auto",
+        frame: normalizeFrame(row.frame),
         premium: !!row.premium,
       };
     });
@@ -1847,7 +2486,8 @@ app.get('/api/global-chat/messages', async (req, res) => {
     // Pega as 100 mensagens MAIS RECENTES. Antes pegava as 100 mais antigas,
     // então mensagens novas eram salvas mas não apareciam no Chat ToolFlix.
     const r = await pool.query(`
-      SELECT gc.id, gc.nick, gc.xp, gc.level, gc.is_guest, gc.message, gc.created_at, gc.frame, u.avatar
+      SELECT gc.id, gc.nick, gc.xp, gc.level, gc.is_guest, gc.message, gc.created_at, u.frame AS live_frame, u.avatar,
+             u.name_color, u.badge, u.title
       FROM global_chat gc
       LEFT JOIN users u ON u.id = gc.user_id
       ORDER BY gc.created_at DESC
@@ -1866,7 +2506,8 @@ app.get('/api/global-chat/messages', async (req, res) => {
           xp: Number(m.xp || 0),
           level,
           avatar: normalizeAvatarFilename(m.avatar, level),
-          frame: m.frame || 'auto',
+          frame: m.is_guest ? 'none' : normalizeFrame(m.live_frame),
+          ...cosmeticView(m),
           is_guest: !!m.is_guest,
           message: m.message,
           created_at: Number(m.created_at || 0)
@@ -1906,14 +2547,14 @@ app.post('/api/global-chat/send', authOptional, async (req, res) => {
     let xp = 0;
     let level = 1;
     let isGuest = !userId;
-    let frame = 'auto';
+    let frame = 'none';
 
     if (userId) {
       const ur = await pool.query(`SELECT nick, xp, frame FROM users WHERE id=$1 LIMIT 1`, [userId]);
       nick = ur.rows[0]?.nick || nick || 'Usuário';
       xp = Number(ur.rows[0]?.xp || 0);
       level = xpToLevel(xp);
-      frame = ur.rows[0]?.frame || 'auto';
+      frame = normalizeFrame(ur.rows[0]?.frame);
     } else {
       const raw = senderKey.replace(/^guest:/, '');
       const suffix = raw.slice(-2).padStart(2, '0').replace(/\s/g, '');
@@ -1931,6 +2572,7 @@ app.post('/api/global-chat/send', authOptional, async (req, res) => {
       [msgId, senderKey, userId, nick, xp, level, isGuest, text, now, frame]
     );
 
+    if (userId) bumpDaily(userId, 'chat', 1).catch(() => {});
     res.json({ ok: true });
   } catch (e) {
     console.error('GLOBAL_CHAT_SEND_FAIL:', e);
