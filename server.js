@@ -484,6 +484,11 @@ async function initDb() {
   `);
 
   await pool.query(`
+    ALTER TABLE global_chat
+    ADD COLUMN IF NOT EXISTS big_emoji TEXT DEFAULT NULL;
+  `);
+
+  await pool.query(`
     CREATE INDEX IF NOT EXISTS global_chat_created_idx
     ON global_chat(created_at ASC);
   `);
@@ -1042,6 +1047,24 @@ const TITLE_ITEMS = [
   { key: "lenda",    text: "Lenda do ToolFlix",  price: 900, rarity: "legendary" },
 ];
 
+// Emojis gigantes do bate papo (comprados na loja, enviados como mensagem gigante)
+const BIG_EMOJI_ITEMS = [
+  { key: "fire",      emoji: "🔥", name: "Fogo",            price: 100, rarity: "common" },
+  { key: "laugh",     emoji: "😂", name: "Rindo alto",      price: 100, rarity: "common" },
+  { key: "heart",     emoji: "❤️", name: "Coração",         price: 150, rarity: "common" },
+  { key: "hundred",   emoji: "💯", name: "Cem por cento",   price: 200, rarity: "rare" },
+  { key: "angry",     emoji: "😡", name: "Bravo",           price: 200, rarity: "rare" },
+  { key: "party",     emoji: "🎉", name: "Festa",           price: 250, rarity: "rare" },
+  { key: "cry",       emoji: "😭", name: "Chorando",        price: 250, rarity: "rare" },
+  { key: "mindblown", emoji: "🤯", name: "Cabeça explodindo", price: 300, rarity: "epic" },
+  { key: "poop",      emoji: "💩", name: "Cocô",            price: 300, rarity: "epic" },
+  { key: "ghost",     emoji: "👻", name: "Fantasma",        price: 350, rarity: "epic" },
+  { key: "skull",     emoji: "💀", name: "Caveira",         price: 400, rarity: "epic" },
+  { key: "rocket",    emoji: "🚀", name: "Foguete",         price: 500, rarity: "legendary" },
+  { key: "dragon",    emoji: "🐉", name: "Dragão",          price: 600, rarity: "legendary" },
+  { key: "crown",     emoji: "👑", name: "Coroa real",      price: 800, rarity: "legendary" },
+];
+
 // Pacotes de XP (consumíveis: não vão pro inventário)
 const XP_PACKS = [
   { amount: 100,  price: 60 },
@@ -1117,10 +1140,14 @@ TITLE_ITEMS.forEach((t) =>
 XP_PACKS.forEach((p) =>
   SHOP_ITEMS.push({ id: `xp:${p.amount}`, type: "xp", key: String(p.amount), amount: p.amount, name: `+${p.amount} XP`, price: p.price, rarity: "common" })
 );
+BIG_EMOJI_ITEMS.forEach((e) =>
+  SHOP_ITEMS.push({ id: `emote:${e.key}`, type: "emote", key: e.key, emoji: e.emoji, name: e.name, price: e.price, rarity: e.rarity })
+);
 
 const SHOP_BY_ID = new Map(SHOP_ITEMS.map((i) => [i.id, i]));
 const COLOR_KEYS = new Set(COLOR_ITEMS.map((c) => c.key));
 const BADGE_EMOJI = Object.fromEntries(BADGE_ITEMS.map((b) => [b.key, b.emoji]));
+const EMOTE_BY_KEY = Object.fromEntries(BIG_EMOJI_ITEMS.map((e) => [e.key, e.emoji]));
 const TITLE_TEXT = Object.fromEntries(TITLE_ITEMS.map((t) => [t.key, t.text]));
 
 // Como o nome colorido / selo / título aparecem no chat e no perfil
@@ -2487,7 +2514,7 @@ app.get('/api/global-chat/messages', async (req, res) => {
     // Pega as 100 mensagens MAIS RECENTES. Antes pegava as 100 mais antigas,
     // então mensagens novas eram salvas mas não apareciam no Chat ToolFlix.
     const r = await pool.query(`
-      SELECT gc.id, gc.nick, gc.xp, gc.level, gc.is_guest, gc.message, gc.created_at, u.frame AS live_frame, u.avatar,
+      SELECT gc.id, gc.nick, gc.xp, gc.level, gc.is_guest, gc.message, gc.big_emoji, gc.created_at, u.frame AS live_frame, u.avatar,
              u.name_color, u.badge, u.title
       FROM global_chat gc
       LEFT JOIN users u ON u.id = gc.user_id
@@ -2511,6 +2538,7 @@ app.get('/api/global-chat/messages', async (req, res) => {
           ...cosmeticView(m),
           is_guest: !!m.is_guest,
           message: m.message,
+          big_emoji: m.big_emoji || "",
           created_at: Number(m.created_at || 0)
         };
       })
@@ -2524,10 +2552,23 @@ app.get('/api/global-chat/messages', async (req, res) => {
 app.post('/api/global-chat/send', authOptional, async (req, res) => {
   try {
     const text = (req.body?.message || '').toString().trim();
-    if (!text) return res.status(400).json({ ok: false, error: 'MESSAGE_REQUIRED' });
     if (text.length > GLOBAL_CHAT_MAX_LEN) {
       return res.status(400).json({ ok: false, error: 'MESSAGE_TOO_LONG', max: GLOBAL_CHAT_MAX_LEN });
     }
+
+    // emoji gigante: precisa estar no catálogo e o usuário logado precisa ter comprado
+    const emoteKey = String(req.body?.big_emoji || '').trim().toLowerCase();
+    let bigEmoji = '';
+    if (emoteKey) {
+      const emoji = EMOTE_BY_KEY[emoteKey];
+      if (!emoji) return res.status(400).json({ ok: false, error: 'INVALID_EMOTE' });
+      if (!req.user?.id) return res.status(403).json({ ok: false, error: 'LOGIN_REQUIRED' });
+      if (!(await userOwns(req.user.id, `emote:${emoteKey}`))) {
+        return res.status(403).json({ ok: false, error: 'NOT_OWNED' });
+      }
+      bigEmoji = emoji;
+    }
+    if (!text && !bigEmoji) return res.status(400).json({ ok: false, error: 'MESSAGE_REQUIRED' });
 
     const now = Date.now();
     const senderKey = getVisitorKey(req);
@@ -2568,9 +2609,9 @@ app.post('/api/global-chat/send', authOptional, async (req, res) => {
 
     const msgId = 'gc_' + Math.random().toString(36).slice(2, 10);
     await pool.query(
-      `INSERT INTO global_chat(id,sender_key,user_id,nick,xp,level,is_guest,message,created_at,frame)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-      [msgId, senderKey, userId, nick, xp, level, isGuest, text, now, frame]
+      `INSERT INTO global_chat(id,sender_key,user_id,nick,xp,level,is_guest,message,big_emoji,created_at,frame)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [msgId, senderKey, userId, nick, xp, level, isGuest, text, bigEmoji || null, now, frame]
     );
 
     if (userId) bumpDaily(userId, 'chat', 1).catch(() => {});
