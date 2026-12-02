@@ -553,6 +553,24 @@ async function initDb() {
   `);
   await pool.query(`CREATE INDEX IF NOT EXISTS points_log_user_idx ON points_log(user_id, created_at DESC);`);
 
+  // Presentes entre jogadores (log + avisos pendentes)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS gifts(
+      id BIGSERIAL PRIMARY KEY,
+      from_user_id TEXT NOT NULL,
+      from_nick TEXT NOT NULL,
+      to_user_id TEXT NOT NULL,
+      to_nick TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      price BIGINT NOT NULL,
+      message TEXT,
+      created_at BIGINT NOT NULL,
+      seen_at BIGINT
+    );
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS gifts_to_idx ON gifts(to_user_id, seen_at);`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS gifts_from_idx ON gifts(from_user_id, created_at DESC);`);
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS challenge_claims(
       user_id TEXT NOT NULL,
@@ -1226,6 +1244,7 @@ app.get("/api/shop", auth, async (req, res) => {
       [req.user.id, today]
     );
     const xpBought = Number(xpDay.rows[0]?.xp_bought || 0);
+    const giftsToday = await giftsSentToday(pool, req.user.id);
 
     const baseItem = {
       id: "avatar:level-1-1", type: "avatar", key: "level-1-1", file: BASE_AVATAR,
@@ -1248,6 +1267,8 @@ app.get("/api/shop", auth, async (req, res) => {
       },
       xpDailyCap: XP_DAILY_CAP,
       xpBoughtToday: xpBought,
+      giftDailyLimit: GIFT_DAILY_LIMIT,
+      giftsLeftToday: Math.max(0, GIFT_DAILY_LIMIT - giftsToday),
       items,
     });
   } catch (e) {
@@ -1333,6 +1354,217 @@ app.post("/api/shop/buy", auth, async (req, res) => {
     res.status(500).json({ ok: false, error: "SHOP_BUY_FAIL" });
   } finally {
     client.release();
+  }
+});
+
+/* ---------- PRESENTES ---------- */
+
+const GIFT_DAILY_LIMIT = 5;            // presentes que cada jogador pode enviar por dia (horário de Brasília)
+const GIFT_MSG_MAX = 80;               // tamanho máximo da mensagem do presente
+const GIFT_ANNOUNCE_IN_CHAT = true;    // true = avisa no bate papo público; false = só o amigo fica sabendo
+
+function giftDayStartMs() {
+  return Date.parse(dayKey() + "T00:00:00-03:00");
+}
+
+async function giftsSentToday(db, userId) {
+  const r = await db.query(
+    `SELECT COUNT(*) AS c FROM gifts WHERE from_user_id=$1 AND created_at>=$2`,
+    [userId, giftDayStartMs()]
+  );
+  return Number(r.rows[0]?.c || 0);
+}
+
+// sugestões de nick enquanto digita
+app.get("/api/shop/gift-users", auth, async (req, res) => {
+  try {
+    const q = String(req.query.q || "").trim().slice(0, 32).replace(/[\\%_]/g, "\\$&");
+    if (q.length < 2) return res.json({ ok: true, users: [] });
+    const r = await pool.query(
+      `SELECT nick FROM users WHERE nick ILIKE $1 AND id <> $2 ORDER BY nick ASC LIMIT 8`,
+      [q + "%", req.user.id]
+    );
+    res.json({ ok: true, users: r.rows.map((x) => x.nick) });
+  } catch (e) {
+    console.error("GIFT_USERS_FAIL:", e);
+    res.status(500).json({ ok: false, error: "GIFT_USERS_FAIL" });
+  }
+});
+
+app.post("/api/shop/gift", auth, async (req, res) => {
+  const item = SHOP_BY_ID.get(String(req.body?.id || ""));
+  if (!item) return res.status(400).json({ ok: false, error: "INVALID_ITEM" });
+  if (item.type === "xp" || !(item.price > 0)) return res.status(400).json({ ok: false, error: "NOT_GIFTABLE" });
+
+  const toNick = String(req.body?.nick || "").trim();
+  if (!toNick) return res.status(400).json({ ok: false, error: "NICK_REQUIRED" });
+  const message = String(req.body?.message || "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, GIFT_MSG_MAX);
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    // trava o remetente (evita gastar os mesmos pontos em dois presentes ao mesmo tempo)
+    const me = await client.query(`SELECT id, nick, points FROM users WHERE id=$1 FOR UPDATE`, [req.user.id]);
+    if (!me.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ ok: false, error: "NOT_FOUND" });
+    }
+    const sender = me.rows[0];
+
+    const to = await client.query(`SELECT id, nick FROM users WHERE LOWER(nick)=LOWER($1) LIMIT 1`, [toNick]);
+    if (!to.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ ok: false, error: "USER_NOT_FOUND" });
+    }
+    const target = to.rows[0];
+    if (String(target.id) === String(sender.id)) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ ok: false, error: "SELF_GIFT" });
+    }
+
+    const has = await client.query(
+      `SELECT 1 FROM user_inventory WHERE user_id=$1 AND item_id=$2`,
+      [target.id, item.id]
+    );
+    if (has.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ ok: false, error: "RECIPIENT_HAS_ITEM" });
+    }
+
+    const sentToday = await giftsSentToday(client, sender.id);
+    if (sentToday >= GIFT_DAILY_LIMIT) {
+      await client.query("ROLLBACK");
+      return res.status(429).json({ ok: false, error: "GIFT_DAILY_LIMIT", limit: GIFT_DAILY_LIMIT });
+    }
+
+    const points = Number(sender.points || 0);
+    if (points < item.price) {
+      await client.query("ROLLBACK");
+      return res.status(402).json({ ok: false, error: "NOT_ENOUGH_POINTS", need: item.price, have: points });
+    }
+
+    const now = Date.now();
+    await client.query(`UPDATE users SET points = points - $2 WHERE id=$1`, [sender.id, item.price]);
+
+    const ins = await client.query(
+      `INSERT INTO user_inventory(user_id, item_id, acquired_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`,
+      [target.id, item.id, now]
+    );
+    if (!ins.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ ok: false, error: "RECIPIENT_HAS_ITEM" });
+    }
+
+    await client.query(
+      `INSERT INTO gifts(from_user_id, from_nick, to_user_id, to_nick, item_id, price, message, created_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [sender.id, sender.nick, target.id, target.nick, item.id, item.price, message || null, now]
+    );
+    await client.query(
+      `INSERT INTO points_log(user_id, delta, reason, created_at) VALUES($1,$2,$3,$4)`,
+      [sender.id, -item.price, `gift:${item.id}:${target.nick}`, now]
+    );
+
+    await client.query("COMMIT");
+
+    // aviso opcional no bate papo público (não pode quebrar o presente se falhar)
+    if (GIFT_ANNOUNCE_IN_CHAT) {
+      try {
+        await pool.query(
+          `INSERT INTO global_chat(id,sender_key,user_id,nick,xp,level,is_guest,message,big_emoji,created_at,frame)
+           VALUES($1,'system:gift',NULL,'🎁 Loja',0,1,true,$2,NULL,$3,'none')`,
+          ["gc_" + Math.random().toString(36).slice(2, 10), `${sender.nick} presenteou ${target.nick} com ${item.name} 🎁`, now]
+        );
+      } catch (e) {
+        console.error("GIFT_ANNOUNCE_FAIL:", e);
+      }
+    }
+
+    const row = await loadProfileRow(sender.id);
+    res.json({
+      ok: true,
+      to: target.nick,
+      item: { id: item.id, name: item.name, type: item.type },
+      giftsLeftToday: Math.max(0, GIFT_DAILY_LIMIT - sentToday - 1),
+      profile: buildProfileStatsRow(row),
+    });
+  } catch (e) {
+    try { await client.query("ROLLBACK"); } catch {}
+    console.error("SHOP_GIFT_FAIL:", e);
+    res.status(500).json({ ok: false, error: "SHOP_GIFT_FAIL" });
+  } finally {
+    client.release();
+  }
+});
+
+// presentes que o jogador ainda não viu
+app.get("/api/gifts/pending", auth, async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT id, from_nick, item_id, message, created_at FROM gifts
+       WHERE to_user_id=$1 AND seen_at IS NULL ORDER BY created_at ASC LIMIT 20`,
+      [req.user.id]
+    );
+    res.json({
+      ok: true,
+      gifts: r.rows.map((g) => {
+        const it = SHOP_BY_ID.get(g.item_id) || {};
+        return {
+          id: Number(g.id),
+          from: g.from_nick,
+          message: g.message || "",
+          created_at: Number(g.created_at || 0),
+          item: { id: g.item_id, name: it.name || g.item_id, type: it.type || "", emoji: it.emoji || "" },
+        };
+      }),
+    });
+  } catch (e) {
+    console.error("GIFTS_PENDING_FAIL:", e);
+    res.status(500).json({ ok: false, error: "GIFTS_PENDING_FAIL" });
+  }
+});
+
+app.post("/api/gifts/seen", auth, async (req, res) => {
+  try {
+    await pool.query(`UPDATE gifts SET seen_at=$2 WHERE to_user_id=$1 AND seen_at IS NULL`, [req.user.id, Date.now()]);
+    res.json({ ok: true });
+  } catch (e) {
+    console.error("GIFTS_SEEN_FAIL:", e);
+    res.status(500).json({ ok: false, error: "GIFTS_SEEN_FAIL" });
+  }
+});
+
+// log de presentes para o admin: GET /api/admin/gifts?limit=100
+app.get("/api/admin/gifts", authOptional, requireAdminOrMaster, async (req, res) => {
+  try {
+    const limit = Math.max(1, Math.min(Number(req.query.limit) || 100, 500));
+    const r = await pool.query(
+      `SELECT id, from_nick, to_nick, item_id, price, message, created_at, seen_at
+       FROM gifts ORDER BY created_at DESC LIMIT $1`,
+      [limit]
+    );
+    res.json({
+      ok: true,
+      gifts: r.rows.map((g) => ({
+        id: Number(g.id),
+        from: g.from_nick,
+        to: g.to_nick,
+        item_id: g.item_id,
+        item_name: (SHOP_BY_ID.get(g.item_id) || {}).name || g.item_id,
+        price: Number(g.price || 0),
+        message: g.message || "",
+        created_at: Number(g.created_at || 0),
+        seen: g.seen_at != null,
+      })),
+    });
+  } catch (e) {
+    console.error("ADMIN_GIFTS_FAIL:", e);
+    res.status(500).json({ ok: false, error: "ADMIN_GIFTS_FAIL" });
   }
 });
 
@@ -2514,7 +2746,7 @@ app.get('/api/global-chat/messages', async (req, res) => {
     // Pega as 100 mensagens MAIS RECENTES. Antes pegava as 100 mais antigas,
     // então mensagens novas eram salvas mas não apareciam no Chat ToolFlix.
     const r = await pool.query(`
-      SELECT gc.id, gc.nick, gc.xp, gc.level, gc.is_guest, gc.message, gc.big_emoji, gc.created_at, u.frame AS live_frame, u.avatar,
+      SELECT gc.id, gc.sender_key, gc.nick, gc.xp, gc.level, gc.is_guest, gc.message, gc.big_emoji, gc.created_at, u.frame AS live_frame, u.avatar,
              u.name_color, u.badge, u.title
       FROM global_chat gc
       LEFT JOIN users u ON u.id = gc.user_id
@@ -2537,6 +2769,7 @@ app.get('/api/global-chat/messages', async (req, res) => {
           frame: m.is_guest ? 'none' : normalizeFrame(m.live_frame),
           ...cosmeticView(m),
           is_guest: !!m.is_guest,
+          system: String(m.sender_key || '').startsWith('system:'),
           message: m.message,
           big_emoji: m.big_emoji || "",
           created_at: Number(m.created_at || 0)
