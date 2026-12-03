@@ -3153,10 +3153,19 @@ app.get(
   async (req, res) => {
     await cleanupExpiredChats();
 
+    // inclui a última mensagem de cada chat (prévia + "aguardando resposta" no painel admin)
     const r = await pool.query(`
-      SELECT c.id, c.user_id, u.nick, c.created_at, c.expires_at, c.last_activity_at
+      SELECT c.id, c.user_id, u.nick, c.created_at, c.expires_at, c.last_activity_at,
+             lm.message AS last_message, lm.sender AS last_sender, lm.created_at AS last_message_at
       FROM chats c
       LEFT JOIN users u ON u.id = c.user_id
+      LEFT JOIN LATERAL (
+        SELECT m.message, m.sender, m.created_at
+        FROM chat_messages m
+        WHERE m.chat_id = c.id
+        ORDER BY m.created_at DESC
+        LIMIT 1
+      ) lm ON true
       ORDER BY c.last_activity_at DESC, c.created_at DESC
     `);
 
