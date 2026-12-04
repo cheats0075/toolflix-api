@@ -529,6 +529,7 @@ async function initDb() {
     ADD COLUMN IF NOT EXISTS name_color TEXT,
     ADD COLUMN IF NOT EXISTS badge TEXT,
     ADD COLUMN IF NOT EXISTS title TEXT,
+    ADD COLUMN IF NOT EXISTS profile_bg TEXT,
     ADD COLUMN IF NOT EXISTS login_streak INT NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS login_streak_day TEXT;
   `);
@@ -801,7 +802,7 @@ app.post("/api/login", async (req, res) => {
 app.get("/api/me", auth, async (req, res) => {
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title,profile_bg
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -847,7 +848,7 @@ app.get("/api/profile/me", auth, async (req, res) => {
     await cleanupExpiredPremiumAccounts();
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title,profile_bg
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -870,7 +871,7 @@ app.get("/api/profile/:nick", async (req, res) => {
     const nick = (req.params.nick || "").toString().trim();
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title,profile_bg
          FROM users
          WHERE LOWER(nick)=LOWER($1)
          LIMIT 1`,
@@ -897,7 +898,7 @@ app.post("/api/profile/avatar", auth, async (req, res) => {
 
     const userR = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title,profile_bg
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -913,7 +914,7 @@ app.post("/api/profile/avatar", auth, async (req, res) => {
 
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title,profile_bg
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -945,7 +946,7 @@ app.post("/api/profile/frame", auth, async (req, res) => {
 
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title,profile_bg
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -987,7 +988,7 @@ app.post("/api/profile/action", auth, async (req, res) => {
 
     const r = await pool.query(
       `SELECT id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title,profile_bg
          FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
@@ -1083,6 +1084,18 @@ const BIG_EMOJI_ITEMS = [
   { key: "crown",     emoji: "👑", name: "Coroa real",      price: 800, rarity: "legendary" },
 ];
 
+// Fundos de perfil (todos épicos). A imagem fica em /toolflix/assets/img/backgrounds/<key>.webp
+// (+ <key>-thumb.webp para a prévia na loja). Para mudar o preço, edite BG_PRICE.
+const BG_PRICE = 900;
+const BG_ITEMS = [
+  { key: "nebula-roxa",     name: "Nebulosa Roxa" },
+  { key: "aurora-boreal",   name: "Aurora Boreal" },
+  { key: "neon-synthwave",  name: "Neon Synthwave" },
+  { key: "magma",           name: "Magma" },
+  { key: "abismo-azul",     name: "Abismo Azul" },
+  { key: "galaxia-dourada", name: "Galáxia Dourada" },
+];
+
 // Pacotes de XP (consumíveis: não vão pro inventário)
 const XP_PACKS = [
   { amount: 100,  price: 60 },
@@ -1158,12 +1171,16 @@ TITLE_ITEMS.forEach((t) =>
 XP_PACKS.forEach((p) =>
   SHOP_ITEMS.push({ id: `xp:${p.amount}`, type: "xp", key: String(p.amount), amount: p.amount, name: `+${p.amount} XP`, price: p.price, rarity: "common" })
 );
+BG_ITEMS.forEach((b) =>
+  SHOP_ITEMS.push({ id: `bg:${b.key}`, type: "bg", key: b.key, name: b.name, price: BG_PRICE, rarity: "epic" })
+);
 BIG_EMOJI_ITEMS.forEach((e) =>
   SHOP_ITEMS.push({ id: `emote:${e.key}`, type: "emote", key: e.key, emoji: e.emoji, name: e.name, price: e.price, rarity: e.rarity })
 );
 
 const SHOP_BY_ID = new Map(SHOP_ITEMS.map((i) => [i.id, i]));
 const COLOR_KEYS = new Set(COLOR_ITEMS.map((c) => c.key));
+const BG_KEYS = new Set(BG_ITEMS.map((b) => b.key));
 const BADGE_EMOJI = Object.fromEntries(BADGE_ITEMS.map((b) => [b.key, b.emoji]));
 const EMOTE_BY_KEY = Object.fromEntries(BIG_EMOJI_ITEMS.map((e) => [e.key, e.emoji]));
 const TITLE_TEXT = Object.fromEntries(TITLE_ITEMS.map((t) => [t.key, t.text]));
@@ -1173,7 +1190,8 @@ function cosmeticView(row) {
   const nc = row?.name_color && COLOR_KEYS.has(row.name_color) ? `nc-${row.name_color}` : "";
   const badge = row?.badge ? BADGE_EMOJI[row.badge] || "" : "";
   const title = row?.title ? TITLE_TEXT[row.title] || "" : "";
-  return { nameClass: nc, badgeEmoji: badge, titleText: title };
+  const profileBg = row?.profile_bg && BG_KEYS.has(row.profile_bg) ? row.profile_bg : "";
+  return { nameClass: nc, badgeEmoji: badge, titleText: title, profileBg };
 }
 
 function normalizeFrame(f) {
@@ -1217,7 +1235,7 @@ async function userOwns(userId, itemId) {
 }
 
 const PROFILE_COLS = `id,nick,xp,premium,premium_until,created_at,last_login_at,
-              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title`;
+              downloads_count,favorites_count,themes_count,youtube_count,password_temp,avatar,frame,points,name_color,badge,title,profile_bg`;
 
 async function loadProfileRow(userId) {
   const r = await pool.query(`SELECT ${PROFILE_COLS} FROM users WHERE id=$1 LIMIT 1`, [userId]);
@@ -1229,7 +1247,7 @@ async function loadProfileRow(userId) {
 app.get("/api/shop", auth, async (req, res) => {
   try {
     const u = await pool.query(
-      `SELECT points, avatar, frame, name_color, badge, title FROM users WHERE id=$1 LIMIT 1`,
+      `SELECT points, avatar, frame, name_color, badge, title, profile_bg FROM users WHERE id=$1 LIMIT 1`,
       [req.user.id]
     );
     if (!u.rowCount) return res.status(404).json({ ok: false, error: "NOT_FOUND" });
@@ -1264,6 +1282,7 @@ app.get("/api/shop", auth, async (req, res) => {
         color: row.name_color || null,
         badge: row.badge || null,
         title: row.title || null,
+        bg: row.profile_bg && BG_KEYS.has(row.profile_bg) ? row.profile_bg : null,
       },
       xpDailyCap: XP_DAILY_CAP,
       xpBoughtToday: xpBought,
@@ -1572,7 +1591,7 @@ app.post("/api/shop/equip", auth, async (req, res) => {
   try {
     const slot = String(req.body?.slot || "").toLowerCase();
     const id = req.body?.id == null ? null : String(req.body.id);
-    const COL = { avatar: "avatar", frame: "frame", color: "name_color", badge: "badge", title: "title" };
+    const COL = { avatar: "avatar", frame: "frame", color: "name_color", badge: "badge", title: "title", bg: "profile_bg" };
     if (!COL[slot]) return res.status(400).json({ ok: false, error: "INVALID_SLOT" });
 
     let value;
