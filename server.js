@@ -1538,7 +1538,11 @@ app.get("/api/gifts/pending", auth, async (req, res) => {
           from: g.from_nick,
           message: g.message || "",
           created_at: Number(g.created_at || 0),
-          item: { id: g.item_id, name: it.name || g.item_id, type: it.type || "", emoji: it.emoji || "" },
+          item: {
+            id: g.item_id, name: it.name || g.item_id, type: it.type || "", emoji: it.emoji || "",
+            key: it.key || "", file: it.file || "", frame: it.frame || null, text: it.text || "",
+            rarity: it.rarity || "common",
+          },
         };
       }),
     });
@@ -1550,7 +1554,18 @@ app.get("/api/gifts/pending", auth, async (req, res) => {
 
 app.post("/api/gifts/seen", auth, async (req, res) => {
   try {
-    await pool.query(`UPDATE gifts SET seen_at=$2 WHERE to_user_id=$1 AND seen_at IS NULL`, [req.user.id, Date.now()]);
+    // com "ids" marca só os presentes já abertos; sem "ids" marca todos (compatível com a versão antiga)
+    const ids = Array.isArray(req.body && req.body.ids)
+      ? req.body.ids.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0).slice(0, 50)
+      : null;
+    if (ids && ids.length) {
+      await pool.query(
+        `UPDATE gifts SET seen_at=$2 WHERE to_user_id=$1 AND seen_at IS NULL AND id = ANY($3::bigint[])`,
+        [req.user.id, Date.now(), ids]
+      );
+    } else if (!ids) {
+      await pool.query(`UPDATE gifts SET seen_at=$2 WHERE to_user_id=$1 AND seen_at IS NULL`, [req.user.id, Date.now()]);
+    }
     res.json({ ok: true });
   } catch (e) {
     console.error("GIFTS_SEEN_FAIL:", e);
